@@ -1,0 +1,133 @@
+name: TaskGuard Playwright
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  api-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: python scripts/check-redaction.py
+      - name: Run API tests
+        run: npx playwright test --project=api
+        env:
+          BASE_URL: ${{ vars.BASE_URL }}
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          MEMBER_EMAIL: ${{ secrets.MEMBER_EMAIL }}
+          MEMBER_PASSWORD: ${{ secrets.MEMBER_PASSWORD }}
+      - name: Redact and verify reports
+        id: redact
+        if: ${{ !cancelled() }}
+        run: python scripts/redact-reports.py
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
+        with:
+          name: playwright-report-api
+          path: playwright-report/
+          retention-days: 14
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() && !cancelled() && steps.redact.outcome == 'success' }}
+        with:
+          name: test-results-api
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  ui-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install chromium --with-deps
+      - name: Run UI tests
+        run: npx playwright test --project=ui
+        env:
+          BASE_URL: ${{ vars.BASE_URL }}
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          MEMBER_EMAIL: ${{ secrets.MEMBER_EMAIL }}
+          MEMBER_PASSWORD: ${{ secrets.MEMBER_PASSWORD }}
+      - name: Redact and verify reports
+        id: redact
+        if: ${{ !cancelled() }}
+        run: python scripts/redact-reports.py
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
+        with:
+          name: playwright-report-ui
+          path: playwright-report/
+          retention-days: 14
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() && !cancelled() && steps.redact.outcome == 'success' }}
+        with:
+          name: test-results-ui
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  quality-gate:
+    name: quality-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    needs: [api-tests, ui-tests]
+    if: ${{ always() }}
+    steps:
+      - name: Require both test jobs to succeed
+        env:
+          API_RESULT: ${{ needs.api-tests.result }}
+          UI_RESULT: ${{ needs.ui-tests.result }}
+        run: |
+          printf 'api-tests=%s\nui-tests=%s\n' "$API_RESULT" "$UI_RESULT"
+          if [ "$API_RESULT" = 'success' ] && [ "$UI_RESULT" = 'success' ]; then
+            exit 0
+          else
+            exit 1
+          fi
+
+  publish-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [api-tests, ui-tests]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: playwright-report-ui
+          path: site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - name: Publish UI report
+        id: deployment
+        uses: actions/deploy-pages@v4
